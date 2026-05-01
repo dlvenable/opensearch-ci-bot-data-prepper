@@ -21,6 +21,7 @@ import org.opensearch.dataprepper.model.configuration.PluginSetting;
 import org.opensearch.dataprepper.model.event.Event;
 import org.opensearch.dataprepper.model.plugin.InvalidPluginConfigurationException;
 import org.opensearch.dataprepper.model.plugin.PluginConfigObservable;
+import org.opensearch.dataprepper.model.plugin.PluginFactory;
 import org.opensearch.dataprepper.model.record.Record;
 import org.opensearch.dataprepper.model.sink.AbstractSink;
 import org.opensearch.dataprepper.model.sink.Sink;
@@ -29,6 +30,7 @@ import org.opensearch.dataprepper.plugins.common.opensearch.ServerlessNetworkPol
 import org.opensearch.dataprepper.plugins.common.opensearch.ServerlessNetworkPolicyUpdaterFactory;
 import org.opensearch.dataprepper.plugins.common.opensearch.ServerlessOptionsFactory;
 import org.opensearch.dataprepper.plugins.sink.opensearch.configuration.OpenSearchSinkConfig;
+import org.opensearch.dataprepper.plugins.sink.opensearch.configuration.PullIndexingConfig;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.ClusterSettingsParser;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.CustomDocumentBuilderFactory;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.IndexManager;
@@ -47,6 +49,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
+
+import org.opensearch.dataprepper.model.configuration.PluginModel;
 
 @DataPrepperPlugin(name = "opensearch", pluginType = Sink.class, pluginConfigurationType = OpenSearchSinkConfig.class)
 public class OpenSearchSink extends AbstractSink<Record<Event>> {
@@ -80,6 +84,7 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
                         final AwsCredentialsSupplier awsCredentialsSupplier,
                         final PipelineDescription pipelineDescription,
                         final PluginConfigObservable pluginConfigObservable,
+                        final PluginFactory pluginFactory,
                         final OpenSearchSinkConfig openSearchSinkConfiguration) {
     super(pluginSetting, Integer.MAX_VALUE, INITIALIZE_RETRY_WAIT_TIME_MS);
     this.awsCredentialsSupplier = awsCredentialsSupplier;
@@ -113,11 +118,22 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
             openSearchSinkConfig.getIndexConfiguration().getActions(),
             expressionEvaluator);
 
-    this.ingester = new BulkIngester(openSearchSinkConfig, expressionEvaluator, resolvedSinkContext,
-            pluginMetrics, pipeline, eventActionResolver,
-            openSearchClient, () -> openSearchClientRefresher.get(),
-            this::getIndexManager, this::getFailurePipeline,
-            new CustomDocumentBuilderFactory().create(this.indexType));
+    final PullIndexingConfig pullIndexingConfig = openSearchSinkConfiguration.getPullIndexing();
+    if (pullIndexingConfig != null) {
+      final PluginModel engineModel = pullIndexingConfig.getEngine();
+      final PluginSetting enginePluginSetting = new PluginSetting(
+              engineModel.getPluginName(), engineModel.getPluginSettings());
+      enginePluginSetting.setPipelineName(pipeline);
+      final PullEngine pullEngine = pluginFactory.loadPlugin(PullEngine.class, enginePluginSetting);
+      this.ingester = new PullIngester(pullEngine, openSearchSinkConfig, expressionEvaluator,
+              resolvedSinkContext, eventActionResolver);
+    } else {
+      this.ingester = new BulkIngester(openSearchSinkConfig, expressionEvaluator, resolvedSinkContext,
+              pluginMetrics, pipeline, eventActionResolver,
+              openSearchClient, () -> openSearchClientRefresher.get(),
+              this::getIndexManager, this::getFailurePipeline,
+              new CustomDocumentBuilderFactory().create(this.indexType));
+    }
   }
 
   @Override
@@ -157,14 +173,16 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
 
     maybeUpdateServerlessNetworkPolicy();
 
-    // Create index with semantic enrichment via AWS control plane (AOSS or managed domain) if configured.
-    new SemanticEnrichmentIndexManager(awsCredentialsSupplier).maybeCreateIndex(
-            connectionConfiguration,
-            openSearchSinkConfig.getIndexConfiguration().getSemanticEnrichmentConfig(),
-            openSearchSinkConfig.getIndexConfiguration().getSemanticEnrichmentResourceName(),
-            configuredIndexAlias);
+    if (!(ingester instanceof PullIngester)) {
+      // Create index with semantic enrichment via AWS control plane (AOSS or managed domain) if configured.
+      new SemanticEnrichmentIndexManager(awsCredentialsSupplier).maybeCreateIndex(
+              openSearchSinkConfig.getConnectionConfiguration(),
+              openSearchSinkConfig.getIndexConfiguration().getSemanticEnrichmentConfig(),
+              openSearchSinkConfig.getIndexConfiguration().getSemanticEnrichmentResourceName(),
+              configuredIndexAlias);
 
-    indexManager.setupIndex();
+      indexManager.setupIndex();
+    }
 
     ingester.initialize();
 
