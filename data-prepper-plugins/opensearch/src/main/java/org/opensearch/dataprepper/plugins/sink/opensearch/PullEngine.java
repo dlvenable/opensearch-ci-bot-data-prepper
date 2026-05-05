@@ -10,7 +10,7 @@
 package org.opensearch.dataprepper.plugins.sink.opensearch;
 
 public interface PullEngine {
-    void initialize(int partitionCount);
+    void initialize(String topicName, int partitionCount);
 
     void write(int partition, String key, byte[] document);
 

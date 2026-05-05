@@ -44,8 +44,8 @@ public class KafkaPullEngine implements PullEngine {
     }
 
     @Override
-    public void initialize(final int partitionCount) {
-        this.topicName = resolveTopicName();
+    public void initialize(final String topicName, final int partitionCount) {
+        this.topicName = topicName;
 
         createTopic(topicName, partitionCount);
 
@@ -81,13 +81,6 @@ public class KafkaPullEngine implements PullEngine {
         if (producer != null) {
             producer.close();
         }
-    }
-
-    private String resolveTopicName() {
-        if (config.getTopic() != null && config.getTopic().getName() != null) {
-            return config.getTopic().getName();
-        }
-        return null;
     }
 
     void setTopicName(final String topicName) {

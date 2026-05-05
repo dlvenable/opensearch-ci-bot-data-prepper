@@ -7,60 +7,73 @@
  * compatible open source license.
  */
 
-package org.opensearch.dataprepper.plugins.sink.opensearch;
+package org.opensearch.dataprepper.plugins.sink.opensearch.pull_ingestion;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.opensearch.dataprepper.expression.ExpressionEvaluator;
 import org.opensearch.dataprepper.model.event.Event;
 import org.opensearch.dataprepper.model.record.Record;
 import org.opensearch.dataprepper.model.sink.SinkContext;
+import org.opensearch.dataprepper.plugins.sink.opensearch.DocumentIdResolver;
+import org.opensearch.dataprepper.plugins.sink.opensearch.EventActionResolver;
+import org.opensearch.dataprepper.plugins.sink.opensearch.Ingester;
+import org.opensearch.dataprepper.plugins.sink.opensearch.OpenSearchSinkConfiguration;
+import org.opensearch.dataprepper.plugins.sink.opensearch.PullEngine;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.DocumentBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.Collection;
-import java.util.HashMap;
-import java.util.Map;
 
 public class PullIngester implements Ingester {
     private static final Logger LOG = LoggerFactory.getLogger(PullIngester.class);
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final int PHASE_1_PARTITION_COUNT = 1;
 
     private final PullEngine pullEngine;
+    private final IndexRouter indexRouter;
+    private final IndexShardProvider indexShardProvider;
+    private final PullIngestionEnvelopeBuilder envelopeBuilder;
+    private final DocumentIdResolver documentIdResolver;
     private final OpenSearchSinkConfiguration openSearchSinkConfig;
     private final ExpressionEvaluator expressionEvaluator;
     private final SinkContext sinkContext;
     private final EventActionResolver eventActionResolver;
 
-    private final String documentId;
-    private final String documentIdField;
+    private final String routingField;
+    private final String routing;
     private final String versionExpression;
     private final String documentRootKey;
 
     public PullIngester(final PullEngine pullEngine,
+                        final IndexRouter indexRouter,
+                        final IndexShardProvider indexShardProvider,
+                        final PullIngestionEnvelopeBuilder envelopeBuilder,
+                        final DocumentIdResolver documentIdResolver,
                         final OpenSearchSinkConfiguration openSearchSinkConfig,
                         final ExpressionEvaluator expressionEvaluator,
                         final SinkContext sinkContext,
                         final EventActionResolver eventActionResolver) {
         this.pullEngine = pullEngine;
+        this.indexRouter = indexRouter;
+        this.indexShardProvider = indexShardProvider;
+        this.envelopeBuilder = envelopeBuilder;
+        this.documentIdResolver = documentIdResolver;
         this.openSearchSinkConfig = openSearchSinkConfig;
         this.expressionEvaluator = expressionEvaluator;
         this.sinkContext = sinkContext;
         this.eventActionResolver = eventActionResolver;
 
-        this.documentId = openSearchSinkConfig.getIndexConfiguration().getDocumentId();
-        this.documentIdField = openSearchSinkConfig.getIndexConfiguration().getDocumentIdField();
+        this.routingField = openSearchSinkConfig.getIndexConfiguration().getRoutingField();
+        this.routing = openSearchSinkConfig.getIndexConfiguration().getRouting();
         this.versionExpression = openSearchSinkConfig.getIndexConfiguration().getVersionExpression();
         this.documentRootKey = openSearchSinkConfig.getIndexConfiguration().getDocumentRootKey();
     }
 
     @Override
     public void initialize() throws IOException {
-        pullEngine.initialize(PHASE_1_PARTITION_COUNT);
+        final String indexName = openSearchSinkConfig.getIndexConfiguration().getIndexAlias();
+        indexRouter.initialize(indexName);
+        final String topicName = indexShardProvider.getIngestionTopic(indexName);
+        pullEngine.initialize(topicName, indexRouter.getNumberOfShards());
     }
 
     @Override
@@ -71,15 +84,19 @@ public class PullIngester implements Ingester {
             final Event event = record.getData();
 
             try {
-                final String docId = resolveDocumentId(event);
+                final String docId = documentIdResolver.resolve(event)
+                        .orElseThrow(() -> new IllegalStateException("document_id is required for pull-based ingestion"));
                 final long version = resolveVersion(event);
                 final String action = eventActionResolver.resolveAction(event, indexName);
                 final String source = DocumentBuilder.build(event, documentRootKey,
                         sinkContext.getTagsTargetKey(), sinkContext.getIncludeKeys(), sinkContext.getExcludeKeys());
 
-                final byte[] envelope = buildEnvelope(docId, version, source, action);
+                final byte[] envelope = envelopeBuilder.build(docId, version, source, action);
 
-                pullEngine.write(0, docId, envelope);
+                final String routingValue = resolveRouting(event, docId);
+                final int partition = indexRouter.getShardForRouting(routingValue);
+
+                pullEngine.write(partition, docId, envelope);
                 event.getEventHandle().release(true);
             } catch (final Exception e) {
                 LOG.error("Failed to write event to pull engine", e);
@@ -95,32 +112,6 @@ public class PullIngester implements Ingester {
         pullEngine.shutdown();
     }
 
-    byte[] buildEnvelope(final String id, final long version, final String source, final String opType) throws JsonProcessingException {
-        final Map<String, Object> envelope = new HashMap<>();
-        envelope.put("_id", id);
-        envelope.put("_version", String.valueOf(version));
-        envelope.put("_op_type", opType);
-
-        try {
-            envelope.put("_source", OBJECT_MAPPER.readTree(source));
-        } catch (final JsonProcessingException e) {
-            LOG.error("Failed to parse source document as JSON, writing as raw string", e);
-            envelope.put("_source", source);
-        }
-
-        return OBJECT_MAPPER.writeValueAsBytes(envelope);
-    }
-
-    private String resolveDocumentId(final Event event) {
-        if (documentIdField != null) {
-            return event.get(documentIdField, String.class);
-        }
-        if (documentId != null) {
-            return event.formatString(documentId, expressionEvaluator);
-        }
-        throw new IllegalStateException("document_id is required for pull-based ingestion");
-    }
-
     private long resolveVersion(final Event event) {
         if (versionExpression != null) {
             final String evaluated = event.formatString(versionExpression, expressionEvaluator);
@@ -133,5 +124,22 @@ public class PullIngester implements Ingester {
             }
         }
         throw new IllegalStateException("document_version is required for pull-based ingestion");
+    }
+
+    private String resolveRouting(final Event event, final String docId) {
+        if (routingField != null) {
+            final String value = event.get(routingField, String.class);
+            if (value != null) {
+                return value;
+            }
+        }
+        if (routing != null) {
+            try {
+                return event.formatString(routing, expressionEvaluator);
+            } catch (final Exception e) {
+                LOG.warn("Unable to resolve routing expression '{}', falling back to document ID", routing, e);
+            }
+        }
+        return docId;
     }
 }

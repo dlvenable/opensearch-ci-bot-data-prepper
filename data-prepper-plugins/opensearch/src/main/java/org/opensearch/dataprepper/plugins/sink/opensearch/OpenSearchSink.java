@@ -9,6 +9,7 @@
 
 package org.opensearch.dataprepper.plugins.sink.opensearch;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.opensearch.client.RestHighLevelClient;
 import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.transport.TransportOptions;
@@ -17,6 +18,7 @@ import org.opensearch.dataprepper.expression.ExpressionEvaluator;
 import org.opensearch.dataprepper.model.annotations.DataPrepperPlugin;
 import org.opensearch.dataprepper.model.annotations.DataPrepperPluginConstructor;
 import org.opensearch.dataprepper.model.configuration.PipelineDescription;
+import org.opensearch.dataprepper.model.configuration.PluginModel;
 import org.opensearch.dataprepper.model.configuration.PluginSetting;
 import org.opensearch.dataprepper.model.event.Event;
 import org.opensearch.dataprepper.model.plugin.InvalidPluginConfigurationException;
@@ -40,6 +42,10 @@ import org.opensearch.dataprepper.plugins.sink.opensearch.index.IndexTemplateAPI
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.SemanticEnrichmentIndexManager;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.IndexType;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.TemplateStrategy;
+import org.opensearch.dataprepper.plugins.sink.opensearch.pull_ingestion.IndexRouter;
+import org.opensearch.dataprepper.plugins.sink.opensearch.pull_ingestion.IndexShardProvider;
+import org.opensearch.dataprepper.plugins.sink.opensearch.pull_ingestion.PullIngester;
+import org.opensearch.dataprepper.plugins.sink.opensearch.pull_ingestion.PullIngestionEnvelopeBuilder;
 import org.opensearch.dataprepper.plugins.source.opensearch.configuration.ServerlessOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,8 +55,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
-
-import org.opensearch.dataprepper.model.configuration.PluginModel;
 
 @DataPrepperPlugin(name = "opensearch", pluginType = Sink.class, pluginConfigurationType = OpenSearchSinkConfig.class)
 public class OpenSearchSink extends AbstractSink<Record<Event>> {
@@ -125,8 +129,15 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
               engineModel.getPluginName(), engineModel.getPluginSettings());
       enginePluginSetting.setPipelineName(pipeline);
       final PullEngine pullEngine = pluginFactory.loadPlugin(PullEngine.class, enginePluginSetting);
-      this.ingester = new PullIngester(pullEngine, openSearchSinkConfig, expressionEvaluator,
-              resolvedSinkContext, eventActionResolver);
+      final IndexShardProvider indexShardProvider = new IndexShardProvider(restHighLevelClient);
+      final IndexRouter indexRouter = new IndexRouter(indexShardProvider);
+      final PullIngestionEnvelopeBuilder envelopeBuilder = new PullIngestionEnvelopeBuilder(new ObjectMapper());
+      final DocumentIdResolver documentIdResolver = new DocumentIdResolver(
+              openSearchSinkConfig.getIndexConfiguration().getDocumentIdField(),
+              openSearchSinkConfig.getIndexConfiguration().getDocumentId(),
+              expressionEvaluator);
+      this.ingester = new PullIngester(pullEngine, indexRouter, indexShardProvider, envelopeBuilder, documentIdResolver,
+              openSearchSinkConfig, expressionEvaluator, resolvedSinkContext, eventActionResolver);
     } else {
       this.ingester = new BulkIngester(openSearchSinkConfig, expressionEvaluator, resolvedSinkContext,
               pluginMetrics, pipeline, eventActionResolver,
@@ -142,7 +153,6 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
         doInitializeInternal();
     } catch (IOException e) {
         LOG.warn("Failed to initialize OpenSearch sink, retrying: {} ", e.getMessage());
-        this.shutdown();
     } catch (InvalidPluginConfigurationException e) {
         LOG.error("Failed to initialize OpenSearch sink due to a configuration error.", e);
         this.shutdown();
@@ -153,7 +163,6 @@ public class OpenSearchSink extends AbstractSink<Record<Event>> {
         throw e;
     } catch (Exception e) {
         LOG.warn("Failed to initialize OpenSearch sink with a retryable exception. ", e);
-        this.shutdown();
     }
   }
 

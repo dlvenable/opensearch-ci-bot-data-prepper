@@ -22,14 +22,4 @@ public class KafkaPullEngineConfig {
     @NotNull
     @NotEmpty
     private List<String> bootstrapServers;
-
-    @Getter
-    @JsonProperty("topic")
-    private TopicConfig topic;
-
-    public static class TopicConfig {
-        @Getter
-        @JsonProperty("name")
-        private String name;
-    }
 }
