@@ -14,6 +14,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Size;
 import lombok.Getter;
+import org.opensearch.dataprepper.model.annotations.Experimental;
 import org.opensearch.dataprepper.model.opensearch.OpenSearchBulkActions;
 import org.opensearch.dataprepper.plugins.sink.opensearch.DistributionVersion;
 import org.opensearch.dataprepper.plugins.sink.opensearch.index.TemplateType;
@@ -329,6 +330,7 @@ public class OpenSearchSinkConfig {
 
     @Getter
     @Valid
+    @Experimental
     @JsonProperty("pull_indexing")
     private PullIndexingConfig pullIndexing = null;
 }
