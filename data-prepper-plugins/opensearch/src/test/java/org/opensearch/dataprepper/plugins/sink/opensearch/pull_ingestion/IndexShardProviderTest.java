@@ -22,6 +22,7 @@ import org.opensearch.client.RestHighLevelClient;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
@@ -33,24 +34,6 @@ import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class IndexShardProviderTest {
-
-    private static final String SETTINGS_RESPONSE = "{\n" +
-            "  \"my-index\": {\n" +
-            "    \"settings\": {\n" +
-            "      \"index\": {\n" +
-            "        \"ingestion_source\": {\n" +
-            "          \"type\": \"kafka\",\n" +
-            "          \"param\": {\n" +
-            "            \"bootstrap_servers\": \"kafka:9092\",\n" +
-            "            \"topic\": \"my-index-ingestion\"\n" +
-            "          }\n" +
-            "        },\n" +
-            "        \"number_of_shards\": \"5\",\n" +
-            "        \"number_of_replicas\": \"1\"\n" +
-            "      }\n" +
-            "    }\n" +
-            "  }\n" +
-            "}";
 
     @Mock
     private RestHighLevelClient restHighLevelClient;
@@ -64,84 +47,118 @@ class IndexShardProviderTest {
     @Mock
     private HttpEntity httpEntity;
 
-    private IndexShardProvider indexShardProvider;
+    private String indexName;
+    private String topicName;
+    private int shardCount;
 
     @BeforeEach
     void setUp() {
+        indexName = UUID.randomUUID().toString();
+        topicName = UUID.randomUUID().toString();
+        shardCount = 5;
+
         when(restHighLevelClient.getLowLevelClient()).thenReturn(restClient);
-        indexShardProvider = new IndexShardProvider(restHighLevelClient);
+    }
+
+    private IndexShardProvider createObjectUnderTest() {
+        return new IndexShardProvider(restHighLevelClient);
+    }
+
+    private String buildSettingsResponse() {
+        return "{\n" +
+                "  \"" + indexName + "\": {\n" +
+                "    \"settings\": {\n" +
+                "      \"index\": {\n" +
+                "        \"ingestion_source\": {\n" +
+                "          \"type\": \"kafka\",\n" +
+                "          \"param\": {\n" +
+                "            \"bootstrap_servers\": \"kafka:9092\",\n" +
+                "            \"topic\": \"" + topicName + "\"\n" +
+                "          }\n" +
+                "        },\n" +
+                "        \"number_of_shards\": \"" + shardCount + "\",\n" +
+                "        \"number_of_replicas\": \"1\"\n" +
+                "      }\n" +
+                "    }\n" +
+                "  }\n" +
+                "}";
     }
 
     @Test
     void getNumberOfShards_fetches_from_cluster() throws IOException {
-        mockSettingsResponse(SETTINGS_RESPONSE);
+        mockSettingsResponse(buildSettingsResponse());
 
-        assertThat(indexShardProvider.getNumberOfShards("my-index"), equalTo(5));
+        assertThat(createObjectUnderTest().getNumberOfShards(indexName), equalTo(shardCount));
     }
 
     @Test
     void getIngestionTopic_fetches_from_cluster() throws IOException {
-        mockSettingsResponse(SETTINGS_RESPONSE);
+        mockSettingsResponse(buildSettingsResponse());
 
-        assertThat(indexShardProvider.getIngestionTopic("my-index"), equalTo("my-index-ingestion"));
+        assertThat(createObjectUnderTest().getIngestionTopic(indexName), equalTo(topicName));
     }
 
     @Test
     void getNumberOfShards_caches_result() throws IOException {
-        mockSettingsResponse(SETTINGS_RESPONSE);
+        mockSettingsResponse(buildSettingsResponse());
 
-        indexShardProvider.getNumberOfShards("my-index");
-        indexShardProvider.getNumberOfShards("my-index");
-        indexShardProvider.getNumberOfShards("my-index");
+        final IndexShardProvider objectUnderTest = createObjectUnderTest();
+        objectUnderTest.getNumberOfShards(indexName);
+        objectUnderTest.getNumberOfShards(indexName);
+        objectUnderTest.getNumberOfShards(indexName);
 
         verify(restClient, times(1)).performRequest(any());
     }
 
     @Test
     void getIngestionTopic_uses_same_cache_as_shards() throws IOException {
-        mockSettingsResponse(SETTINGS_RESPONSE);
+        mockSettingsResponse(buildSettingsResponse());
 
-        indexShardProvider.getNumberOfShards("my-index");
-        indexShardProvider.getIngestionTopic("my-index");
+        final IndexShardProvider objectUnderTest = createObjectUnderTest();
+        objectUnderTest.getNumberOfShards(indexName);
+        objectUnderTest.getIngestionTopic(indexName);
 
         verify(restClient, times(1)).performRequest(any());
     }
 
     @Test
     void invalidate_causes_refetch() throws IOException {
-        mockSettingsResponse(SETTINGS_RESPONSE);
-        indexShardProvider.getNumberOfShards("my-index");
+        mockSettingsResponse(buildSettingsResponse());
+        final IndexShardProvider objectUnderTest = createObjectUnderTest();
+        objectUnderTest.getNumberOfShards(indexName);
 
-        indexShardProvider.invalidate("my-index");
+        objectUnderTest.invalidate(indexName);
 
-        final String updatedResponse = SETTINGS_RESPONSE.replace("\"5\"", "\"10\"");
+        final int updatedShardCount = 10;
+        final String updatedResponse = buildSettingsResponse().replace(
+                "\"" + shardCount + "\"", "\"" + updatedShardCount + "\"");
         mockSettingsResponse(updatedResponse);
 
-        assertThat(indexShardProvider.getNumberOfShards("my-index"), equalTo(10));
+        assertThat(objectUnderTest.getNumberOfShards(indexName), equalTo(updatedShardCount));
         verify(restClient, times(2)).performRequest(any());
     }
 
     @Test
     void getNumberOfShards_throws_when_settings_missing() throws IOException {
-        mockSettingsResponse("{\"my-index\": {\"settings\": {}}}");
+        mockSettingsResponse("{\"" + indexName + "\": {\"settings\": {}}}");
 
-        assertThrows(IllegalStateException.class, () -> indexShardProvider.getNumberOfShards("my-index"));
+        assertThrows(IllegalStateException.class, () -> createObjectUnderTest().getNumberOfShards(indexName));
     }
 
     @Test
     void getIngestionTopic_throws_when_ingestion_source_missing() throws IOException {
         final String noIngestionSource = "{\n" +
-                "  \"my-index\": {\n" +
+                "  \"" + indexName + "\": {\n" +
                 "    \"settings\": {\n" +
                 "      \"index\": {\n" +
-                "        \"number_of_shards\": \"5\"\n" +
+                "        \"number_of_shards\": \"" + shardCount + "\"\n" +
                 "      }\n" +
                 "    }\n" +
                 "  }\n" +
                 "}";
         mockSettingsResponse(noIngestionSource);
 
-        assertThrows(IllegalStateException.class, () -> indexShardProvider.getIngestionTopic("my-index"));
+        assertThrows(IllegalStateException.class, () -> createObjectUnderTest().getIngestionTopic(indexName));
     }
 
     private void mockSettingsResponse(final String json) throws IOException {

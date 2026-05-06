@@ -9,9 +9,6 @@
 
 package org.opensearch.dataprepper.plugins.sink.opensearch.pull.kafka;
 
-import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.admin.AdminClientConfig;
-import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -23,31 +20,30 @@ import org.opensearch.dataprepper.plugins.sink.opensearch.PullEngine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.Collections;
 import java.util.Properties;
-import java.util.concurrent.ExecutionException;
 
-@DataPrepperPlugin(name = "kafka", pluginType = PullEngine.class, pluginConfigurationType = KafkaPullEngineConfig.class)
+@DataPrepperPlugin(name = "kafka", pluginType = PullEngine.class, pluginConfigurationType = KafkaPullEngineConfig.class,
+        packagesToScan = {KafkaPullEngine.class})
 public class KafkaPullEngine implements PullEngine {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaPullEngine.class);
 
-    private final KafkaPullEngineConfig config;
     private final String bootstrapServers;
+    private final TopicManager topicManager;
 
     private KafkaProducer<String, byte[]> producer;
     private String topicName;
 
     @DataPrepperPluginConstructor
-    public KafkaPullEngine(final KafkaPullEngineConfig config) {
-        this.config = config;
+    public KafkaPullEngine(final KafkaPullEngineConfig config, final TopicManager topicManager) {
         this.bootstrapServers = String.join(",", config.getBootstrapServers());
+        this.topicManager = topicManager;
     }
 
     @Override
     public void initialize(final String topicName, final int partitionCount) {
         this.topicName = topicName;
 
-        createTopic(topicName, partitionCount);
+        topicManager.createTopicWithPartitions(topicName, partitionCount);
 
         final Properties producerProps = new Properties();
         producerProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
@@ -80,30 +76,6 @@ public class KafkaPullEngine implements PullEngine {
     public void shutdown() {
         if (producer != null) {
             producer.close();
-        }
-    }
-
-    void setTopicName(final String topicName) {
-        this.topicName = topicName;
-    }
-
-    private void createTopic(final String topicName, final int partitionCount) {
-        final Properties adminProps = new Properties();
-        adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-
-        try (final AdminClient adminClient = AdminClient.create(adminProps)) {
-            final NewTopic newTopic = new NewTopic(topicName, partitionCount, (short) 1);
-            adminClient.createTopics(Collections.singleton(newTopic)).all().get();
-            LOG.info("Created Kafka topic '{}' with {} partition(s)", topicName, partitionCount);
-        } catch (final ExecutionException e) {
-            if (e.getCause() instanceof org.apache.kafka.common.errors.TopicExistsException) {
-                LOG.info("Kafka topic '{}' already exists", topicName);
-            } else {
-                throw new RuntimeException("Failed to create Kafka topic: " + topicName, e);
-            }
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while creating Kafka topic: " + topicName, e);
         }
     }
 }

@@ -9,30 +9,24 @@
 
 package org.opensearch.dataprepper.plugins.sink.opensearch.pull.kafka;
 
-import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.admin.CreateTopicsResult;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.KafkaFuture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedConstruction;
-import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.UUID;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.lenient;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
-import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -43,85 +37,86 @@ class KafkaPullEngineTest {
     private KafkaPullEngineConfig config;
 
     @Mock
-    private KafkaPullEngineConfig.TopicConfig topicConfig;
+    private TopicManager topicManager;
+
+    private String topicName;
+    private String key;
+    private byte[] document;
+    private int partitionCount;
 
     @BeforeEach
     void setUp() {
+        topicName = UUID.randomUUID().toString();
+        key = UUID.randomUUID().toString();
+        document = UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8);
+        partitionCount = 5;
+
         when(config.getBootstrapServers()).thenReturn(List.of("localhost:9092"));
-        lenient().when(config.getTopic()).thenReturn(topicConfig);
-        lenient().when(topicConfig.getName()).thenReturn("test-topic");
+    }
+
+    private KafkaPullEngine createObjectUnderTest() {
+        return new KafkaPullEngine(config, topicManager);
     }
 
     @Test
-    void write_sends_record_to_correct_partition() throws Exception {
-        final KafkaPullEngine engine = new KafkaPullEngine(config);
+    void initialize_delegates_topic_creation_to_topic_manager() {
+        final KafkaPullEngine objectUnderTest = createObjectUnderTest();
 
-        try (final MockedStatic<AdminClient> adminClientStatic = mockAdminClient();
-             final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
+        try (final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
+            objectUnderTest.initialize(topicName, partitionCount);
+        }
 
-            engine.initialize(1);
+        verify(topicManager).createTopicWithPartitions(topicName, partitionCount);
+    }
+
+    @Test
+    void write_sends_record_to_correct_partition() {
+        final KafkaPullEngine objectUnderTest = createObjectUnderTest();
+
+        try (final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
+            objectUnderTest.initialize(topicName, partitionCount);
 
             final KafkaProducer<String, byte[]> mockProducer = producerConstruction.constructed().get(0);
-            final byte[] document = "{\"_id\":\"abc\"}".getBytes(StandardCharsets.UTF_8);
 
-            engine.write(0, "abc", document);
+            objectUnderTest.write(0, key, document);
 
             @SuppressWarnings("unchecked")
             final ArgumentCaptor<ProducerRecord<String, byte[]>> captor = ArgumentCaptor.forClass(ProducerRecord.class);
             verify(mockProducer).send(captor.capture(), any());
 
             final ProducerRecord<String, byte[]> record = captor.getValue();
-            assertThat(record.topic(), equalTo("test-topic"));
+            assertThat(record.topic(), equalTo(topicName));
             assertThat(record.partition(), equalTo(0));
-            assertThat(record.key(), equalTo("abc"));
+            assertThat(record.key(), equalTo(key));
             assertThat(record.value(), equalTo(document));
         }
     }
 
     @Test
-    void flush_delegates_to_producer() throws Exception {
-        final KafkaPullEngine engine = new KafkaPullEngine(config);
+    void flush_delegates_to_producer() {
+        final KafkaPullEngine objectUnderTest = createObjectUnderTest();
 
-        try (final MockedStatic<AdminClient> adminClientStatic = mockAdminClient();
-             final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
-
-            engine.initialize(1);
+        try (final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
+            objectUnderTest.initialize(topicName, partitionCount);
 
             final KafkaProducer<String, byte[]> mockProducer = producerConstruction.constructed().get(0);
-            engine.flush();
+            objectUnderTest.flush();
 
             verify(mockProducer).flush();
         }
     }
 
     @Test
-    void shutdown_closes_producer() throws Exception {
-        final KafkaPullEngine engine = new KafkaPullEngine(config);
+    void shutdown_closes_producer() {
+        final KafkaPullEngine objectUnderTest = createObjectUnderTest();
 
-        try (final MockedStatic<AdminClient> adminClientStatic = mockAdminClient();
-             final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
-
-            engine.initialize(1);
+        try (final MockedConstruction<KafkaProducer> producerConstruction = mockConstruction(KafkaProducer.class)) {
+            objectUnderTest.initialize(topicName, partitionCount);
 
             final KafkaProducer<String, byte[]> mockProducer = producerConstruction.constructed().get(0);
-            engine.shutdown();
+            objectUnderTest.shutdown();
 
             verify(mockProducer).close();
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private MockedStatic<AdminClient> mockAdminClient() throws Exception {
-        final AdminClient mockAdmin = mock(AdminClient.class);
-        final CreateTopicsResult createTopicsResult = mock(CreateTopicsResult.class);
-        final KafkaFuture<Void> future = mock(KafkaFuture.class);
-
-        when(createTopicsResult.all()).thenReturn(future);
-        when(future.get()).thenReturn(null);
-        when(mockAdmin.createTopics(any())).thenReturn(createTopicsResult);
-
-        final MockedStatic<AdminClient> adminStatic = mockStatic(AdminClient.class);
-        adminStatic.when(() -> AdminClient.create(any(java.util.Properties.class))).thenReturn(mockAdmin);
-        return adminStatic;
     }
 }

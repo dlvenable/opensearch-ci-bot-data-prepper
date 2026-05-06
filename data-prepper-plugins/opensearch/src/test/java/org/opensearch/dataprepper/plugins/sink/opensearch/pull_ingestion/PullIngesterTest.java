@@ -14,7 +14,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.opensearch.dataprepper.expression.ExpressionEvaluator;
@@ -34,10 +33,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
-import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -83,61 +80,75 @@ class PullIngesterTest {
     @Mock
     private IndexConfiguration indexConfiguration;
 
-    private PullIngester pullIngester;
+    private String indexAlias;
+    private String versionExpression;
+    private String ingestionTopic;
+    private int shardCount;
 
     @BeforeEach
     void setUp() {
+        indexAlias = UUID.randomUUID().toString();
+        versionExpression = "${/" + UUID.randomUUID().toString() + "}";
+        ingestionTopic = UUID.randomUUID().toString();
+        shardCount = 5;
+
         when(openSearchSinkConfig.getIndexConfiguration()).thenReturn(indexConfiguration);
-        lenient().when(indexConfiguration.getVersionExpression()).thenReturn("${/version}");
+        lenient().when(indexConfiguration.getVersionExpression()).thenReturn(versionExpression);
         lenient().when(indexConfiguration.getDocumentRootKey()).thenReturn(null);
-        lenient().when(indexConfiguration.getIndexAlias()).thenReturn("test-index");
+        lenient().when(indexConfiguration.getIndexAlias()).thenReturn(indexAlias);
         lenient().when(indexConfiguration.getRoutingField()).thenReturn(null);
         lenient().when(indexConfiguration.getRouting()).thenReturn(null);
 
         lenient().when(sinkContext.getTagsTargetKey()).thenReturn(null);
         lenient().when(sinkContext.getIncludeKeys()).thenReturn(null);
         lenient().when(sinkContext.getExcludeKeys()).thenReturn(null);
+    }
 
-        pullIngester = new PullIngester(pullEngine, indexRouter, indexShardProvider, envelopeBuilder, documentIdResolver,
+    private PullIngester createObjectUnderTest() {
+        return new PullIngester(pullEngine, indexRouter, indexShardProvider, envelopeBuilder, documentIdResolver,
                 openSearchSinkConfig, expressionEvaluator, sinkContext, eventActionResolver);
     }
 
     @Test
     void initialize_initializes_index_router_and_pull_engine() throws IOException {
-        when(indexRouter.getNumberOfShards()).thenReturn(5);
-        when(indexShardProvider.getIngestionTopic("test-index")).thenReturn("test-index-ingestion");
+        when(indexRouter.getNumberOfShards()).thenReturn(shardCount);
+        when(indexShardProvider.getIngestionTopic(indexAlias)).thenReturn(ingestionTopic);
 
-        pullIngester.initialize();
+        createObjectUnderTest().initialize();
 
-        verify(indexRouter).initialize("test-index");
-        verify(pullEngine).initialize("test-index-ingestion", 5);
+        verify(indexRouter).initialize(indexAlias);
+        verify(pullEngine).initialize(ingestionTopic, shardCount);
     }
 
     @Test
     void output_writes_event_to_correct_partition() throws Exception {
-        final Event event = createEvent(Map.of("doc_id", "abc123", "version", "1000", "field", "value"));
-        final byte[] envelopeBytes = "envelope".getBytes();
+        final String docId = UUID.randomUUID().toString();
+        final String versionValue = "1000";
+        final String action = UUID.randomUUID().toString();
+        final int partition = 3;
+        final Event event = createEvent(Map.of("field", UUID.randomUUID().toString()));
+        final byte[] envelopeBytes = UUID.randomUUID().toString().getBytes();
 
-        when(documentIdResolver.resolve(event)).thenReturn(Optional.of("abc123"));
-        when(event.formatString("${/version}", expressionEvaluator)).thenReturn("1000");
-        when(eventActionResolver.resolveAction(event, "test-index")).thenReturn("index");
-        when(envelopeBuilder.build(eq("abc123"), eq(1000L), anyString(), eq("index"))).thenReturn(envelopeBytes);
-        when(indexRouter.getShardForRouting("abc123")).thenReturn(3);
+        when(documentIdResolver.resolve(event)).thenReturn(Optional.of(docId));
+        when(event.formatString(versionExpression, expressionEvaluator)).thenReturn(versionValue);
+        when(eventActionResolver.resolveAction(event, indexAlias)).thenReturn(action);
+        when(envelopeBuilder.build(eq(docId), eq(1000L), anyString(), eq(action))).thenReturn(envelopeBytes);
+        when(indexRouter.getShardForRouting(docId)).thenReturn(partition);
 
-        pullIngester.output(List.of(new Record<>(event)));
+        createObjectUnderTest().output(List.of(new Record<>(event)));
 
-        verify(pullEngine).write(3, "abc123", envelopeBytes);
+        verify(pullEngine).write(partition, docId, envelopeBytes);
         verify(pullEngine).flush();
         verify(event.getEventHandle()).release(true);
     }
 
     @Test
     void output_releases_event_handle_false_on_failure() {
-        final Event event = createEvent(Map.of("field", "value"));
+        final Event event = createEvent(Map.of("field", UUID.randomUUID().toString()));
 
         when(documentIdResolver.resolve(event)).thenReturn(Optional.empty());
 
-        pullIngester.output(List.of(new Record<>(event)));
+        createObjectUnderTest().output(List.of(new Record<>(event)));
 
         verify(pullEngine, never()).write(anyInt(), anyString(), any(byte[].class));
         verify(pullEngine).flush();
@@ -146,35 +157,37 @@ class PullIngesterTest {
 
     @Test
     void output_uses_routing_field_when_configured() throws Exception {
-        when(indexConfiguration.getRoutingField()).thenReturn("tenant_id");
+        final String routingField = UUID.randomUUID().toString();
+        final String routingValue = UUID.randomUUID().toString();
+        final String docId = UUID.randomUUID().toString();
+        final int partition = 2;
 
-        pullIngester = new PullIngester(pullEngine, indexRouter, indexShardProvider, envelopeBuilder, documentIdResolver,
-                openSearchSinkConfig, expressionEvaluator, sinkContext, eventActionResolver);
+        when(indexConfiguration.getRoutingField()).thenReturn(routingField);
 
-        final Event event = createEvent(Map.of("doc_id", "abc123", "version", "1", "tenant_id", "tenant-A"));
+        final Event event = createEvent(Map.of("field", UUID.randomUUID().toString()));
 
-        when(documentIdResolver.resolve(event)).thenReturn(Optional.of("abc123"));
-        when(event.formatString("${/version}", expressionEvaluator)).thenReturn("1");
-        when(event.get("tenant_id", String.class)).thenReturn("tenant-A");
-        when(eventActionResolver.resolveAction(event, "test-index")).thenReturn("index");
-        when(envelopeBuilder.build(eq("abc123"), eq(1L), anyString(), eq("index"))).thenReturn(new byte[0]);
-        when(indexRouter.getShardForRouting("tenant-A")).thenReturn(2);
+        when(documentIdResolver.resolve(event)).thenReturn(Optional.of(docId));
+        when(event.formatString(versionExpression, expressionEvaluator)).thenReturn("1");
+        when(event.get(routingField, String.class)).thenReturn(routingValue);
+        when(eventActionResolver.resolveAction(event, indexAlias)).thenReturn("index");
+        when(envelopeBuilder.build(eq(docId), eq(1L), anyString(), eq("index"))).thenReturn(new byte[0]);
+        when(indexRouter.getShardForRouting(routingValue)).thenReturn(partition);
 
-        pullIngester.output(List.of(new Record<>(event)));
+        createObjectUnderTest().output(List.of(new Record<>(event)));
 
-        verify(indexRouter).getShardForRouting("tenant-A");
-        verify(pullEngine).write(eq(2), eq("abc123"), any(byte[].class));
+        verify(indexRouter).getShardForRouting(routingValue);
+        verify(pullEngine).write(eq(partition), eq(docId), any(byte[].class));
     }
 
     @Test
     void shutdown_delegates_to_pull_engine() {
-        pullIngester.shutdown();
+        createObjectUnderTest().shutdown();
         verify(pullEngine).shutdown();
     }
 
     @Test
     void output_with_empty_records_only_flushes() {
-        pullIngester.output(Collections.emptyList());
+        createObjectUnderTest().output(Collections.emptyList());
 
         verify(pullEngine, never()).write(anyInt(), anyString(), any(byte[].class));
         verify(pullEngine).flush();

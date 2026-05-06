@@ -19,6 +19,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.UUID;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
@@ -34,52 +35,62 @@ class IndexRouterTest {
     @Mock
     private IndexShardProvider indexShardProvider;
 
-    private IndexRouter indexRouter;
+    private String indexName;
+    private int shardCount;
 
     @BeforeEach
     void setUp() {
-        indexRouter = new IndexRouter(indexShardProvider);
+        indexName = UUID.randomUUID().toString();
+        shardCount = 5;
+    }
+
+    private IndexRouter createObjectUnderTest() {
+        return new IndexRouter(indexShardProvider);
     }
 
     @Test
     void initialize_fetches_shard_count_from_provider() throws IOException {
-        when(indexShardProvider.getNumberOfShards("my-index")).thenReturn(5);
+        when(indexShardProvider.getNumberOfShards(indexName)).thenReturn(shardCount);
 
-        indexRouter.initialize("my-index");
+        final IndexRouter objectUnderTest = createObjectUnderTest();
+        objectUnderTest.initialize(indexName);
 
-        verify(indexShardProvider).getNumberOfShards("my-index");
-        assertThat(indexRouter.getNumberOfShards(), equalTo(5));
+        verify(indexShardProvider).getNumberOfShards(indexName);
+        assertThat(objectUnderTest.getNumberOfShards(), equalTo(shardCount));
     }
 
     @Test
     void getNumberOfShards_throws_if_not_initialized() {
-        assertThrows(IllegalStateException.class, () -> indexRouter.getNumberOfShards());
+        assertThrows(IllegalStateException.class, () -> createObjectUnderTest().getNumberOfShards());
     }
 
     @Test
     void getShardForRouting_throws_if_not_initialized() {
-        assertThrows(IllegalStateException.class, () -> indexRouter.getShardForRouting("doc1"));
+        assertThrows(IllegalStateException.class, () -> createObjectUnderTest().getShardForRouting(UUID.randomUUID().toString()));
     }
 
     @Test
     void getShardForRouting_returns_valid_partition() throws IOException {
-        when(indexShardProvider.getNumberOfShards("my-index")).thenReturn(5);
-        indexRouter.initialize("my-index");
+        when(indexShardProvider.getNumberOfShards(indexName)).thenReturn(shardCount);
+        final IndexRouter objectUnderTest = createObjectUnderTest();
+        objectUnderTest.initialize(indexName);
 
-        for (final String id : List.of("abc", "xyz", "doc-001", "a-very-long-document-id-12345")) {
-            final int shard = indexRouter.getShardForRouting(id);
+        for (final String id : List.of(UUID.randomUUID().toString(), UUID.randomUUID().toString(), UUID.randomUUID().toString())) {
+            final int shard = objectUnderTest.getShardForRouting(id);
             assertThat(shard, greaterThanOrEqualTo(0));
-            assertThat(shard, lessThan(5));
+            assertThat(shard, lessThan(shardCount));
         }
     }
 
     @Test
     void getShardForRouting_is_deterministic() throws IOException {
-        when(indexShardProvider.getNumberOfShards("my-index")).thenReturn(3);
-        indexRouter.initialize("my-index");
+        when(indexShardProvider.getNumberOfShards(indexName)).thenReturn(shardCount);
+        final IndexRouter objectUnderTest = createObjectUnderTest();
+        objectUnderTest.initialize(indexName);
 
-        assertThat(indexRouter.getShardForRouting("test-id"),
-                equalTo(indexRouter.getShardForRouting("test-id")));
+        final String routingId = UUID.randomUUID().toString();
+        assertThat(objectUnderTest.getShardForRouting(routingId),
+                equalTo(objectUnderTest.getShardForRouting(routingId)));
     }
 
     @ParameterizedTest
@@ -89,19 +100,21 @@ class IndexRouterTest {
             "12, 1"
     })
     void getShardForRouting_known_values_for_abc123(final int shardCount, final int expectedShard) throws IOException {
-        when(indexShardProvider.getNumberOfShards("my-index")).thenReturn(shardCount);
-        indexRouter.initialize("my-index");
+        when(indexShardProvider.getNumberOfShards(indexName)).thenReturn(shardCount);
+        final IndexRouter objectUnderTest = createObjectUnderTest();
+        objectUnderTest.initialize(indexName);
 
-        assertThat(indexRouter.getShardForRouting("abc123"), equalTo(expectedShard));
+        assertThat(objectUnderTest.getShardForRouting("abc123"), equalTo(expectedShard));
     }
 
     @Test
     void getShardForRouting_calls_provider_each_time() throws IOException {
-        when(indexShardProvider.getNumberOfShards("my-index")).thenReturn(5, 10);
-        indexRouter.initialize("my-index");
+        when(indexShardProvider.getNumberOfShards(indexName)).thenReturn(5, 10);
+        final IndexRouter objectUnderTest = createObjectUnderTest();
+        objectUnderTest.initialize(indexName);
 
-        final int firstResult = indexRouter.getShardForRouting("abc123");
-        final int secondResult = indexRouter.getShardForRouting("abc123");
+        final int firstResult = objectUnderTest.getShardForRouting("abc123");
+        final int secondResult = objectUnderTest.getShardForRouting("abc123");
 
         assertThat(firstResult, equalTo(IndexRouter.calculateShard("abc123", 5)));
         assertThat(secondResult, equalTo(IndexRouter.calculateShard("abc123", 10)));
